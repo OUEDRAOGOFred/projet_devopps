@@ -1,0 +1,96 @@
+name: Local AWS emulator demo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  localstack-demo:
+    name: Test, emulate S3, and build images
+    runs-on: ubuntu-latest
+    services:
+      localstack:
+        image: localstack/localstack:latest
+        env:
+          LOCALSTACK_AUTH_TOKEN: ${{ secrets.LOCALSTACK_AUTH_TOKEN }}
+          SERVICES: s3
+          AWS_DEFAULT_REGION: eu-west-1
+        ports:
+          - 4566:4566
+        options: >-
+          --health-cmd "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://localhost:4566/_localstack/health\", timeout=2)'"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+          --health-start-period 20s
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python and uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+          python-version: "3.11"
+
+      - name: Install backend dependencies
+        working-directory: backend
+        run: uv sync --frozen
+
+      - name: Run backend tests
+        working-directory: backend
+        run: uv run pytest -q
+
+      - name: Upload demo model to emulated S3
+        working-directory: backend
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_DEFAULT_REGION: eu-west-1
+        run: |
+          uv run python - <<'PY'
+          from pathlib import Path
+
+          import boto3
+          import joblib
+
+          from app.ml.credit_model import train_credit_model
+
+          bucket = "microscore-models"
+          model_path = Path("/tmp/microscore-model.pkl")
+          joblib.dump(train_credit_model(), model_path)
+
+          s3 = boto3.client(
+              "s3",
+              endpoint_url="http://localhost:4566",
+              region_name="eu-west-1",
+          )
+          s3.create_bucket(
+              Bucket=bucket,
+              CreateBucketConfiguration={"LocationConstraint": "eu-west-1"},
+          )
+          s3.upload_file(str(model_path), bucket, "model.pkl")
+          print("Demo model uploaded to LocalStack S3")
+          PY
+
+      - name: Verify backend loads model from emulated S3
+        working-directory: backend
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_REGION: eu-west-1
+          MODEL_S3_BUCKET: microscore-models
+          MODEL_S3_KEY: model.pkl
+          MODEL_PATH: /tmp/model-from-localstack.pkl
+          S3_ENDPOINT_URL: http://localhost:4566
+        run: |
+          uv run python -c 'from app.ml.model import load_model; model = load_model(); assert model.n_features_in_ == 7; print("Model loaded from LocalStack S3")'
+
+      - name: Build backend image
+        run: docker build -t microscore-backend:ci ./backend
+
+      - name: Build frontend image
+        run: docker build -t microscore-frontend:ci ./frontend
